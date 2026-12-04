@@ -25,6 +25,9 @@ jobs:
   build-macos:
     runs-on: macos-13   # Mac Intel con Xcode: compila universal2 (arm64 + x86_64)
     timeout-minutes: 30
+    env:
+      # Nunca mostrar la pregunta de inicio automático dentro del runner.
+      EZYPLUGIN_NO_PROMPT: '1'
 
     steps:
       - name: Obtener código
@@ -74,11 +77,11 @@ jobs:
       - name: Smoke test en macOS real (arranca binario + endpoints)
         run: |
           APP_BIN="dist/ezy_plugin_macos.app/Contents/MacOS/ezy_plugin_macos"
+          bash scripts/stop_plugin.sh
           # Se lanza el binario del .app directamente; puede tardar unos segundos
           # en levantar Waitress en el puerto 8000.
           "$APP_BIN" > /tmp/ezyplugin_smoke.log 2>&1 &
-          APP_PID=$!
-          echo "App PID: $APP_PID"
+          echo "App PID: $!"
 
           # Esperar a que el servidor responda (máx. 30 s)
           for i in $(seq 1 30); do
@@ -90,20 +93,47 @@ jobs:
 
           echo "== /version =="
           cat /tmp/version.json
-          grep -q '"ok": true' /tmp/version.json || { echo "FALLO: /version no respondió OK"; kill $APP_PID 2>/dev/null; exit 1; }
+          grep -q '"ok": true' /tmp/version.json || { echo "FALLO: /version no respondió OK"; bash scripts/stop_plugin.sh; exit 1; }
 
           echo "== /impresoras =="
           curl -sf http://127.0.0.1:8000/impresoras || echo "(sin impresoras configuradas en el runner: responde array vacío)"
 
-          kill $APP_PID 2>/dev/null || true
-          wait $APP_PID 2>/dev/null || true
+          bash scripts/stop_plugin.sh
           echo "SMOKE TEST OK"
+
+      - name: Verificar instancia única (segunda ejecución se cierra sola)
+        run: |
+          APP_BIN="dist/ezy_plugin_macos.app/Contents/MacOS/ezy_plugin_macos"
+          bash scripts/stop_plugin.sh
+          "$APP_BIN" > /tmp/ezyplugin_first.log 2>&1 &
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/version > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          # La segunda copia debe salir sola (código 0) sin levantar otro servidor.
+          "$APP_BIN" --autostart > /tmp/ezyplugin_second.log 2>&1
+          SECOND_EXIT=$?
+          echo "Segunda ejecución terminó con código $SECOND_EXIT"
+          [ "$SECOND_EXIT" -eq 0 ] || { echo "FALLO: la segunda copia no salió limpia"; bash scripts/stop_plugin.sh; exit 1; }
+
+          # La instancia original debe seguir respondiendo.
+          curl -sf http://127.0.0.1:8000/version > /dev/null || { echo "FALLO: la instancia activa murió"; bash scripts/stop_plugin.sh; exit 1; }
+
+          LOG="$HOME/Library/Application Support/EzyPlugin/impresion.log"
+          grep -q "ya está activo en este equipo" "$LOG" || { echo "FALLO: falta el aviso de instancia única en el log"; bash scripts/stop_plugin.sh; exit 1; }
+
+          bash scripts/stop_plugin.sh
+          echo "INSTANCIA ÚNICA OK"
 
       - name: Pipeline dry-run (texto + cajón + feed) en macOS real
         run: |
           APP_BIN="dist/ezy_plugin_macos.app/Contents/MacOS/ezy_plugin_macos"
+          bash scripts/stop_plugin.sh
           EZYPLUGIN_DRYRUN=1 "$APP_BIN" > /tmp/ezyplugin_dryrun.log 2>&1 &
-          APP_PID=$!
 
           for i in $(seq 1 30); do
             if curl -sf http://127.0.0.1:8000/version > /dev/null 2>&1; then
@@ -124,17 +154,16 @@ jobs:
               ]
             }')
           echo "Respuesta /imprimir: $RESP"
-          echo "$RESP" | grep -q '"ok": true' || { echo "FALLO: /imprimir en dry-run"; kill $APP_PID 2>/dev/null; exit 1; }
+          echo "$RESP" | grep -q '"ok": true' || { echo "FALLO: /imprimir en dry-run"; bash scripts/stop_plugin.sh; exit 1; }
 
           # Verificar que se escribió el archivo .bin
           DIR="$HOME/Library/Application Support/EzyPlugin"
           sleep 1
           BIN_COUNT=$(ls -1 "$DIR"/impresion_dryrun_*.bin 2>/dev/null | wc -l | tr -d ' ')
           echo "Archivos dry-run generados: $BIN_COUNT"
-          [ "$BIN_COUNT" -ge 1 ] || { echo "FALLO: no se generó .bin"; kill $APP_PID 2>/dev/null; exit 1; }
+          [ "$BIN_COUNT" -ge 1 ] || { echo "FALLO: no se generó .bin"; bash scripts/stop_plugin.sh; exit 1; }
 
-          kill $APP_PID 2>/dev/null || true
-          wait $APP_PID 2>/dev/null || true
+          bash scripts/stop_plugin.sh
           echo "DRY-RUN OK"
 
       - name: Preparar paquete para el suscriptor (app + guía + instalador)

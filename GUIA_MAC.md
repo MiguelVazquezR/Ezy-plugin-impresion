@@ -1,6 +1,6 @@
 # 📱 GUÍA PARA USUARIOS MAC — Plugin de Impresión Ezy Plugin
 
-**Versión del plugin:** 1.2.0
+**Versión del plugin:** 1.3.1
 **Compatibilidad:** macOS 11 (Big Sur) o superior — funciona en **Mac Intel** y **Mac Apple Silicon (M1 / M2 / M3 / M4)**
 
 ---
@@ -30,6 +30,24 @@ macOS **bloquea por seguridad las apps de desarrolladores no verificados**. Es n
 > en la sección **Seguridad**, clic en **"Abrir de todos modos"** junto a la app bloqueada.
 
 ✅ A partir de ahora la app se abre con doble clic normal.
+
+### El ícono del plugin y el inicio automático
+
+Al abrir la app, el ícono de Ezy aparece en la **barra superior**, junto al reloj.
+Haz **clic sobre el ícono** para ver estas opciones:
+
+| Opción | Para qué sirve |
+|---|---|
+| **Abrir al iniciar sesión** (con palomita) | Activa o desactiva que el plugin se abra solo cada vez que enciendes la Mac. |
+| **Abrir carpeta de registros** | Abre la carpeta donde está `impresion.log` por si soporte te lo pide. |
+| **Salir** | Cierra el plugin por completo. Mientras esté cerrado no se pueden imprimir tickets. |
+
+> 💡 **La primera vez** el plugin te pregunta si quieres que se abra solo al iniciar sesión.
+> Si respondes que sí, ya no tendrás que abrirlo cada día: al encender la Mac el plugin
+> arranca solo y en silencio. Puedes cambiarlo cuando quieras desde el menú de arriba.
+
+> ⚠️ **El plugin solo puede estar abierto una vez.** Si haces doble clic otra vez, macOS
+> no duplicará el plugin: aparece un aviso diciendo que ya está activo. No es un error.
 
 ---
 
@@ -112,6 +130,8 @@ Si todo funciona, la impresora debería imprimir el ticket de prueba.
 | No imprime pero el curl responde `ok` | Verifica que la impresora esté encendida y con papel. Revisa `Impresoras y escáneres`. |
 | El cajón de dinero no abre | El cajón debe estar conectado **a la impresora** (puerto RJ11). Compatible con la mayoría de impresoras térmicas. |
 | Ajustes del sistema no muestra la app | La app debe abrirse **una vez** (paso 2) antes de poder configurarla. |
+| Al abrir la app aparece "El plugin ya está activo en este equipo" | Es normal: solo puede haber **una copia** del plugin abierta. Búscalo en la barra superior junto al reloj. |
+| El plugin no se abre solo al encender la Mac | Haz clic en el ícono de la barra superior y activa **Abrir al iniciar sesión**. |
 
 ---
 

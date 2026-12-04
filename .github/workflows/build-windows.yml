@@ -1,0 +1,212 @@
+# ============================================================================
+# build-windows.yml — Compila el plugin de impresión para Windows (.exe) en una
+# máquina virtual de Windows real y lo deja listo para publicar.
+#
+# Cómo usarlo:
+#   1. git push de estos archivos a GitHub.
+#   2. Pestaña "Actions" → "Compilar plugin Windows" → "Run workflow".
+#   3. Al terminar, en "Artifacts" descarga `ezy_plugin_windows`.
+#   4. Copia el .exe a Ezyventas2/public/downloads/ con el mismo nombre.
+#
+# El nombre del .exe sale de VERSION en mi_servidor_impresion.py
+# (ezy_plugin_v1.3.1.exe), así nunca se desfasa de lo que responde /version.
+#
+# El workflow también valida en Windows real:
+#   - el .exe arranca y responde /version y /impresoras;
+#   - una segunda ejecución se cierra sola (instancia única) y avisa a la primera;
+#   - el pipeline de impresión en dry-run genera el archivo .bin.
+# ============================================================================
+name: Compilar plugin Windows
+
+on:
+  workflow_dispatch:  # Botón "Run workflow" en la pestaña Actions
+  push:
+    branches: [main]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # Nunca mostrar la pregunta de inicio automático dentro de la VM.
+      EZYPLUGIN_NO_PROMPT: '1'
+
+    steps:
+      - name: Obtener código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-windows.txt
+
+      - name: Compilar .exe con PyInstaller
+        run: pyinstaller ezy_plugin_windows.spec --noconfirm
+
+      - name: Mostrar el ejecutable generado
+        shell: pwsh
+        run: Get-ChildItem dist | Format-Table Name, Length
+
+      - name: "Smoke test: arranque, /version, /impresoras e instancia única"
+        shell: pwsh
+        run: |
+          # El .exe es onefile: el proceso padre descomprime y lanza un hijo, así
+          # que cerrar solo el padre deja el servidor vivo en el puerto 8000.
+          # Esta función cierra todas las copias y espera a que el puerto quede
+          # libre antes de seguir con el paso siguiente.
+          function Stop-Plugin {
+            Get-Process -Name 'ezy_plugin_v*' -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+            for ($i = 0; $i -lt 20; $i++) {
+              try {
+                Invoke-RestMethod 'http://127.0.0.1:8000/version' -TimeoutSec 1 | Out-Null
+                Start-Sleep -Milliseconds 500
+              } catch {
+                return
+              }
+            }
+            throw 'El puerto 8000 sigue ocupado después de cerrar el plugin'
+          }
+
+          $exe = (Get-ChildItem dist -Filter 'ezy_plugin_v*.exe' |
+                  Select-Object -First 1).FullName
+          if (-not $exe) { throw 'No se encontró el .exe compilado en dist' }
+          Write-Host "Ejecutable: $exe"
+
+          $pluginDir = Join-Path $env:APPDATA 'EzyPlugin'
+          $log = Join-Path $pluginDir 'impresion.log'
+          Remove-Item $log -ErrorAction SilentlyContinue
+          Stop-Plugin
+
+          $app = Start-Process -FilePath $exe -PassThru
+          try {
+            $version = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                $version = Invoke-RestMethod 'http://127.0.0.1:8000/version' -TimeoutSec 2
+                break
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+            if (-not $version) { throw 'El plugin no respondió en /version' }
+
+            Write-Host '== /version =='
+            $version | ConvertTo-Json
+            if ($version.version -notmatch '^1\.3\.') {
+              throw "Versión inesperada: $($version.version)"
+            }
+            if ($version.port -ne 8000) { throw "Puerto inesperado: $($version.port)" }
+
+            Write-Host '== /impresoras =='
+            $printers = Invoke-RestMethod 'http://127.0.0.1:8000/impresoras' -TimeoutSec 10
+            $printers | ConvertTo-Json -Depth 3
+
+            # Segunda ejecución: debe avisar a la instancia activa y cerrarse.
+            $second = Start-Process -FilePath $exe -ArgumentList '--autostart' -PassThru
+            if (-not $second.WaitForExit(20000)) {
+              Stop-Process -Id $second.Id -Force
+              throw 'La segunda copia no se cerró sola: la instancia única falló'
+            }
+            if ($second.ExitCode -ne 0) {
+              throw "La segunda copia terminó con código $($second.ExitCode)"
+            }
+            Write-Host 'La segunda copia se cerró sola.'
+
+            Start-Sleep -Seconds 1
+            $logText = Get-Content $log -Raw -Encoding UTF8
+            foreach ($expected in @('ya está activo en este equipo',
+                                    'segundo intento de ejecuci')) {
+              if ($logText -notmatch [regex]::Escape($expected)) {
+                throw "Falta en impresion.log: $expected"
+              }
+            }
+            Write-Host 'Registro de instancia única verificado.'
+          } finally {
+            Stop-Plugin
+          }
+
+      - name: "Prueba de impresión en dry-run (texto + cajón + feed)"
+        shell: pwsh
+        run: |
+          function Stop-Plugin {
+            Get-Process -Name 'ezy_plugin_v*' -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+            for ($i = 0; $i -lt 20; $i++) {
+              try {
+                Invoke-RestMethod 'http://127.0.0.1:8000/version' -TimeoutSec 1 | Out-Null
+                Start-Sleep -Milliseconds 500
+              } catch {
+                return
+              }
+            }
+            throw 'El puerto 8000 sigue ocupado después de cerrar el plugin'
+          }
+
+          Stop-Plugin
+          $exe = (Get-ChildItem dist -Filter 'ezy_plugin_v*.exe' |
+                  Select-Object -First 1).FullName
+          $pluginDir = Join-Path $env:APPDATA 'EzyPlugin'
+          Get-ChildItem $pluginDir -Filter 'impresion_dryrun_*.bin' -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+
+          $env:EZYPLUGIN_DRYRUN = '1'
+          $app = Start-Process -FilePath $exe -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try {
+                Invoke-RestMethod 'http://127.0.0.1:8000/version' -TimeoutSec 2 | Out-Null
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+            if (-not $ready) { throw 'El plugin no arrancó en modo dry-run' }
+
+            $payload = @{
+              nombreImpresora = 'TEST_WINDOWS'
+              anchoImpresora  = '80mm'
+              operaciones     = @(
+                @{ nombre = 'EscribirTexto'; argumentos = @("PRUEBA WINDOWS`n") },
+                @{ nombre = 'AbrirCajon'; argumentos = @() },
+                @{ nombre = 'Feed'; argumentos = @(3) }
+              )
+            } | ConvertTo-Json -Depth 5
+
+            $response = Invoke-RestMethod 'http://127.0.0.1:8000/imprimir' `
+              -Method Post -ContentType 'application/json' -Body $payload -TimeoutSec 20
+            Write-Host "Respuesta /imprimir: $($response | ConvertTo-Json -Compress)"
+            if (-not $response.ok) { throw 'El plugin rechazó la impresión en dry-run' }
+
+            Start-Sleep -Seconds 1
+            $files = Get-ChildItem $pluginDir -Filter 'impresion_dryrun_*.bin' `
+              -ErrorAction SilentlyContinue
+            Write-Host "Archivos dry-run generados: $($files.Count)"
+            if ($files.Count -lt 1) { throw 'No se generó el archivo .bin de dry-run' }
+            Write-Host "Tamaño del .bin: $($files[0].Length) bytes"
+            if ($files[0].Length -lt 1) { throw 'El .bin de dry-run está vacío' }
+          } finally {
+            Stop-Plugin
+          }
+
+      - name: Empaquetar el .exe para el suscriptor
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist -Filter 'ezy_plugin_v*.exe' | Select-Object -First 1
+          $zip = "dist\$($exe.BaseName)_windows.zip"
+          Compress-Archive -Path $exe.FullName -DestinationPath $zip -Force
+          Get-ChildItem dist -Filter '*_windows.zip' | Format-Table Name, Length
+
+      - name: Publicar artifact descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ezy_plugin_windows
+          path: dist/*_windows.zip
+          if-no-files-found: error
