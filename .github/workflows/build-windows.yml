@@ -9,7 +9,7 @@
 #   4. Copia el .exe a Ezyventas2/public/downloads/ con el mismo nombre.
 #
 # El nombre del .exe sale de VERSION en mi_servidor_impresion.py
-# (ezy_plugin_v1.3.1.exe), así nunca se desfasa de lo que responde /version.
+# (ezy_plugin_v1.3.4.exe), así nunca se desfasa de lo que responde /version.
 #
 # El workflow también valida en Windows real:
 #   - el .exe arranca y responde /version y /impresoras;

@@ -7,7 +7,7 @@ Los íconos también se empaquetan como datos (icon.ico / icon.png) para que el
 ícono de la bandeja del sistema los encuentre en tiempo de ejecución.
 
 El nombre del archivo se toma de VERSION en mi_servidor_impresion.py, así
-ezy_plugin_v1.3.1.exe siempre coincide con lo que responde /version.
+ezy_plugin_v1.3.4.exe siempre coincide con lo que responde /version.
 
 Uso (desde Windows, con el entorno virtual activo):
     pyinstaller ezy_plugin_windows.spec --noconfirm

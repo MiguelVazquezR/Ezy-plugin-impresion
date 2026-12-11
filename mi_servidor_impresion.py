@@ -11,18 +11,26 @@ Command line flags:
     --autostart   Started by the operating system: no dialogs are shown.
 """
 
+import ipaddress
 import logging
 import os
+import ssl
 import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
+from functools import lru_cache
+from urllib.parse import parse_qs, urlparse
 
 import requests
+import urllib3
 from escpos.printer import Dummy
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from PIL import Image
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from waitress import serve
 
 import autostart
@@ -41,7 +49,7 @@ except Exception:
     Menu = None
     MenuItem = None
 
-VERSION = '1.3.1'
+VERSION = '1.3.4'
 APP_TITLE = desktop_notify.APP_TITLE
 PORT = single_instance.DEFAULT_PORT
 TRAY_ICON_FILES = ('icon.ico', 'icon.png')
@@ -59,8 +67,187 @@ DEFAULT_ICON_COLOR = (255, 106, 0, 255)
 AUTOSTART_QUESTION_KEY = 'autostart_question_answered'
 SERVER_START_TIMEOUT_SECONDS = 15.0
 IMAGE_CHUNK_HEIGHT = 60
+# Bands keep a single write small enough for the buffer of these printers; the
+# pause is only a cushion, because the head cannot burn paper faster than a few
+# kilobytes per second. It used to be the 150 ms the head needs for a band, which
+# made a picture wait for the paper twice and was the whole delay on a fast
+# printer (90 mm/s). The cushion is now half of what it was, and the last band
+# never waits: nothing is queued behind it.
+IMAGE_CHUNK_PAUSE_SECONDS = 0.01
+# A ticket repeats the same logo on every sale, and a camera photo can weigh
+# megabytes: the bands are kept in memory so the next print of that picture only
+# writes them again, with no download, resize or dithering.
+IMAGE_CACHE_SECONDS = 900
+IMAGE_CACHE_SIZE = 8
+# A camera photo is decoded at 1/2, 1/4 or 1/8 of its size for free (JPEG only);
+# it is going to be shrunk to a few hundred dots anyway.
+IMAGE_DRAFT_FACTOR = 2
+# Every ticket downloads its logo from the same server, and a TLS handshake is
+# the slowest part of that download over the internet: one client is kept alive
+# between prints, so only the first ticket of the day pays for the handshake.
+# A connection left open by the server shows up as a read error, which is why the
+# client retries once before it gives up.
+HTTP_RETRY_TOTAL = 1
+HTTP_RETRY_BACKOFF_SECONDS = 0.1
+HTTP_CONNECTIONS = 4
+# The download is checked against the public roots that come inside the package,
+# which is all a server of the internet needs. A merchant that serves the POS on
+# the local network, or a developer whose site is signed by a local authority,
+# has a certificate that no package knows: the picture was thrown away and the
+# ticket printed with no logo. The client therefore also trusts the roots of the
+# operating system, and as a last resort accepts a server of this machine or of
+# its network, where the picture that travels is all that is at stake.
+TLS_BUNDLE_FILENAME = 'ca_bundle.pem'
+LOCAL_HOST_NAMES = ('localhost', '127.0.0.1', '::1')
+LOCAL_HOST_SUFFIXES = ('.test', '.localhost', '.local', '.internal')
+TLS_STRICT_ENV_VAR = 'EZYPLUGIN_TLS_STRICT'
 
 logger = logging.getLogger('MiPluginLogger')
+
+# Prepared images: key of the picture and its size -> (moment, ESC/POS bands).
+IMAGE_CACHE = OrderedDict()
+IMAGE_CACHE_LOCK = threading.Lock()
+
+
+# --- HTTP ------------------------------------------------------------------
+
+def build_http_session() -> requests.Session:
+    """
+    Client that keeps the connection to the server open between tickets.
+
+    A ticket used to open a socket and shake hands with the server on every
+    print, which over the internet is the longest part of fetching a logo: the
+    picture itself is a few kilobytes. The session reuses the connection the
+    previous print left ready, and the images are asked for as they are stored —
+    a JPEG or a PNG gains nothing from being compressed again.
+    """
+    session = requests.Session()
+    session.headers.update({'Accept-Encoding': 'identity'})
+
+    # Trusted certificates of this machine, not only the public ones.
+    bundle = certificate_bundle()
+
+    if bundle:
+        session.verify = bundle
+
+    retry = Retry(total=HTTP_RETRY_TOTAL, connect=HTTP_RETRY_TOTAL,
+                  read=HTTP_RETRY_TOTAL, status=0,
+                  backoff_factor=HTTP_RETRY_BACKOFF_SECONDS,
+                  allowed_methods=None)
+    adapter = HTTPAdapter(pool_connections=2, pool_maxsize=HTTP_CONNECTIONS,
+                          max_retries=retry)
+    session.mount('http://', adapter)
+    session.mount('https://', adapter)
+
+    return session
+
+
+# The server answers with several threads at once and a session is not shared
+# between them: each thread keeps its own client, and therefore its own open
+# connection, from one ticket to the next.
+HTTP_CLIENTS = threading.local()
+
+
+def http_client() -> requests.Session:
+    """Client of this thread, opened the first time it needs one."""
+    client = getattr(HTTP_CLIENTS, 'session', None)
+
+    if client is None:
+        client = build_http_session()
+        HTTP_CLIENTS.session = client
+
+    return client
+
+
+@lru_cache(maxsize=1)
+def certificate_bundle() -> str:
+    """
+    File with every certificate this machine trusts, or an empty text.
+
+    The package only carries the public roots, so a certificate signed by the
+    authority of a company network or of a local development site was refused
+    and the picture never reached the paper. The roots of the operating system
+    are copied next to the public ones once per launch; an empty answer means
+    there was nothing to add and the download keeps its usual check.
+    """
+    try:
+        bundle = system_certificates() + public_certificates()
+    except Exception as error:
+        logger.warning(f'No se pudieron leer los certificados del sistema: {error}')
+        return ''
+
+    try:
+        path = os.path.join(obtener_directorio_plugins(), TLS_BUNDLE_FILENAME)
+        with open(path, 'w', encoding='ascii') as file:
+            file.write(bundle)
+    except OSError as error:
+        logger.warning(f'No se pudo guardar el paquete de certificados: {error}')
+        return ''
+
+    return path
+
+
+def system_certificates() -> str:
+    """Roots trusted by the operating system, as PEM (Windows keeps them here)."""
+    certificates = []
+    seen = set()
+
+    for store in ('ROOT', 'CA'):
+        for encoded, kind, trusted in ssl.enum_certificates(store):
+            if kind != 'x509_asn' or not trusted or encoded in seen:
+                continue
+
+            certificate = ssl.DER_cert_to_PEM_cert(encoded)
+
+            if certificate.startswith('-----BEGIN CERTIFICATE-----'):
+                seen.add(encoded)
+                certificates.append(certificate)
+
+    return ''.join(certificates)
+
+
+def public_certificates() -> str:
+    """Public roots that come inside the package."""
+    with open(requests.certs.where(), 'r', encoding='ascii') as file:
+        return file.read()
+
+
+def is_local_host(host) -> bool:
+    """Whether the address is of this machine or of its local network."""
+    if not host:
+        return False
+
+    host = host.lower().strip('[]')
+
+    if host in LOCAL_HOST_NAMES or host.endswith(LOCAL_HOST_SUFFIXES):
+        return True
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+
+    return address.is_private or address.is_loopback or address.is_link_local
+
+
+def may_skip_verification(image_url: str) -> bool:
+    """
+    Whether the picture may be downloaded without checking the certificate.
+
+    Only for a server of the local network: the picture is the only thing that
+    travels, so the worst a false certificate could do is change the logo of a
+    ticket. EZYPLUGIN_TLS_STRICT=1 forbids it even there.
+    """
+    if os.environ.get(TLS_STRICT_ENV_VAR) == '1':
+        return False
+
+    try:
+        host = urlparse(image_url).hostname
+    except ValueError:
+        return False
+
+    return is_local_host(host)
+
 
 app = Flask(__name__)
 CORS(app)
@@ -195,6 +382,13 @@ def post_print():
 
 # --- ESC/POS rendering -----------------------------------------------------
 
+# GS v 0 m xL xH yL yH: the raster image command every ESC/POS printer reads,
+# with the dots of a row running left to right and a set bit meaning ink.
+RASTER_COMMAND = b'\x1d\x76\x30\x00'
+# The picture of Pillow keeps a black dot as a zero; the printer wants a one.
+INK_BITS_TABLE = bytes(255 - value for value in range(256))
+
+
 def resolve_canvas_width(paper_width) -> tuple[int, int]:
     """
     Canvas width and safe content width in pixels for the paper size.
@@ -255,8 +449,12 @@ def run_operations(backend, operations, canvas_width: int,
 def print_remote_image(backend, arguments, canvas_width: int,
                        safe_width: int) -> None:
     """
-    Downloads an image, flattens it over white, centres it on a safe canvas and
-    streams it in chunks so the printer buffer never overflows.
+    Prints an image of the ticket: white paper, black ink, centred on the safe
+    zone and sent in bands so the printer buffer never overflows.
+
+    The picture is downloaded and rasterized only once. A logo repeats on every
+    sale and a camera photo can weigh megabytes, so the next print of the same
+    picture writes the bands it already knows.
     """
     if not arguments or not arguments[0]:
         return
@@ -266,62 +464,304 @@ def print_remote_image(backend, arguments, canvas_width: int,
                        if len(arguments) > 1 and arguments[1] is not None
                        else None)
 
+    started = time.monotonic()
+    cache_key = image_cache_key(image_url, canvas_width, safe_width,
+                                requested_width)
+
+    bands = cached_image_bands(cache_key)
+
+    if bands is None:
+        bands = build_image_bands(image_url, canvas_width, safe_width,
+                                  requested_width)
+        if bands:
+            remember_image_bands(cache_key, bands)
+    else:
+        logger.info('Imagen ya preparada en memoria: no se descarga otra vez.')
+
+    if not bands:
+        return
+
+    logger.info(f'Imagen lista en {(time.monotonic() - started) * 1000:.0f} ms '
+                f'({len(bands)} bandas de {IMAGE_CHUNK_HEIGHT} filas).')
+
+    last_band = len(bands) - 1
+
+    for index, band in enumerate(bands):
+        backend.escribir(band)
+
+        # The cushion separates one write from the next one; the last band has
+        # nothing behind it, so waiting there only delayed the answer.
+        if index < last_band:
+            time.sleep(IMAGE_CHUNK_PAUSE_SECONDS)
+
+    # Safety feed so the last lines come out of the printer.
+    safety_feed = Dummy()
+    safety_feed.text('\n')
+    backend.escribir(safety_feed.output)
+
+
+def image_cache_key(image_url: str, canvas_width: int, safe_width: int,
+                    requested_width) -> tuple:
+    """
+    Identity of the picture, not of the link that carries it.
+
+    The server signs the link of every print with a fresh signature, so the
+    address changes on every ticket while the picture does not: the `src`
+    parameter is what the picture really is.
+    """
     try:
-        logger.info(f'Descargando imagen: {image_url}')
-        response = requests.get(image_url, stream=True, timeout=20)
-        response.raise_for_status()
+        query = parse_qs(urlparse(image_url).query)
+    except ValueError:
+        query = {}
 
-        # 1. Load and flatten transparency over a white background.
-        source_image = Image.open(response.raw).convert('RGBA')
-        white_background = Image.new('RGB', source_image.size, (255, 255, 255))
-        white_background.paste(source_image, mask=source_image.split()[3])
-        cleaned_image = white_background
+    source = (query.get('src') or [image_url])[0]
 
-        # 2. Resize keeping the content inside the safe zone.
-        original_width, original_height = cleaned_image.size
-        if requested_width is not None:
-            target_width = int(requested_width)
-        else:
-            target_width = original_width
+    return (source, canvas_width, safe_width, requested_width)
 
-        content_width = min(target_width, safe_width)
-        ratio = original_height / float(original_width)
-        content_height = int(content_width * ratio)
 
-        resized_image = cleaned_image.resize((content_width, content_height),
-                                             Image.Resampling.LANCZOS)
+def cached_image_bands(cache_key: tuple):
+    """Bands prepared for the same picture a moment ago, or None."""
+    with IMAGE_CACHE_LOCK:
+        entry = IMAGE_CACHE.get(cache_key)
 
-        # 3. Centre the content on a white canvas of the paper width.
-        canvas_image = Image.new('RGB', (canvas_width, content_height),
-                                 (255, 255, 255))
-        offset_x = (canvas_width - content_width) // 2
-        canvas_image.paste(resized_image, (offset_x, 0))
+        if entry is None:
+            return None
 
-        # 4. Dither and stream the image.
-        final_image = canvas_image.convert('1',
-                                           dither=Image.Dither.FLOYDSTEINBERG)
-        logger.info(f'Enviando contenido de {content_width}px centrado en '
-                    f'canvas de {canvas_width}px...')
+        stored_at, bands = entry
 
-        position_y = 0
-        while position_y < content_height:
-            bottom = min(position_y + IMAGE_CHUNK_HEIGHT, content_height)
-            fragment = final_image.crop((0, position_y, canvas_width, bottom))
+        if time.monotonic() - stored_at > IMAGE_CACHE_SECONDS:
+            IMAGE_CACHE.pop(cache_key, None)
+            return None
 
-            chunk_buffer = Dummy()
-            chunk_buffer.image(fragment, impl='bitImageRaster')
-            backend.escribir(chunk_buffer.output)
-            time.sleep(0.15)
-            position_y += IMAGE_CHUNK_HEIGHT
+        IMAGE_CACHE.move_to_end(cache_key)
+        return bands
 
-        # Safety feed so the last lines come out of the printer.
-        safety_feed = Dummy()
-        safety_feed.text('\n')
-        backend.escribir(safety_feed.output)
-        time.sleep(0.1)
+
+def remember_image_bands(cache_key: tuple, bands: list) -> None:
+    """Keeps the bands of a picture, dropping the oldest ones."""
+    with IMAGE_CACHE_LOCK:
+        IMAGE_CACHE[cache_key] = (time.monotonic(), bands)
+        IMAGE_CACHE.move_to_end(cache_key)
+
+        while len(IMAGE_CACHE) > IMAGE_CACHE_SIZE:
+            IMAGE_CACHE.popitem(last=False)
+
+
+def build_image_bands(image_url: str, canvas_width: int, safe_width: int,
+                      requested_width) -> list:
+    """
+    ESC/POS bytes of every band of the image, already dithered.
+
+    An empty list means the picture could not be read: a broken logo must never
+    stop the ticket from printing.
+    """
+    try:
+        downloaded_at = time.monotonic()
+        source_image = download_image(image_url, requested_width, safe_width)
+        logger.info(f'Imagen descargada en '
+                    f'{(time.monotonic() - downloaded_at) * 1000:.0f} ms '
+                    f'({source_image.size[0]}x{source_image.size[1]} px).')
+
+        prepared_at = time.monotonic()
+        printed_image = prepare_image(source_image, canvas_width, safe_width,
+                                      requested_width)
+        logger.info(f'Imagen preparada en '
+                    f'{(time.monotonic() - prepared_at) * 1000:.0f} ms '
+                    f'({printed_image.size[0]}x{printed_image.size[1]} px).')
+
+        return encode_image_bands(printed_image, canvas_width)
 
     except Exception as error:
         logger.error(f'Error procesando imagen: {error}')
+        return []
+
+
+def request_image(image_url: str):
+    """
+    Answer of the server with the picture, ready to be read.
+
+    A certificate that cannot be checked stops a logo from printing, and the
+    servers that raise it are the ones of a company network or of a machine
+    being set up: the request is repeated without the check when that is the
+    case, so the ticket still comes out with its picture.
+    """
+    try:
+        return http_client().get(image_url, stream=True, timeout=(3.05, 20))
+    except requests.exceptions.SSLError as error:
+        if not may_skip_verification(image_url):
+            raise
+
+        # The warning of urllib3 is turned into a line of the plugin log: it
+        # would otherwise be written to an output that a window-less program
+        # does not have.
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        logger.warning(f'El certificado de {urlparse(image_url).hostname} no se '
+                       f'pudo verificar ({error}); se descarga la imagen sin '
+                       f'comprobarlo porque el servidor es local.')
+
+        return http_client().get(image_url, stream=True, timeout=(3.05, 20),
+                                 verify=False)
+
+
+def download_image(image_url: str, requested_width, safe_width: int):
+    """
+    Picture of the address, decoded at the smallest size worth reading.
+
+    A camera photo is normally printed a few hundred dots wide, so Pillow is
+    asked to decode a JPEG at 1/2, 1/4 or 1/8 of its size: it looks the same on
+    paper and the wait disappears.
+    """
+    logger.info(f'Descargando imagen: {image_url}')
+    response = request_image(image_url)
+
+    try:
+        response.raise_for_status()
+
+        image = Image.open(response.raw)
+        width, height = image.size
+
+        if width < 1 or height < 1:
+            raise ValueError('La imagen no tiene tamaño.')
+
+        if image.format == 'JPEG':
+            # The box keeps the shape of the picture: a square one would let the
+            # shorter side stop the reduction, which is how a portrait photo
+            # ended up decoded at full size.
+            draft_width = content_width_for(width, requested_width, safe_width)
+            draft_height = max(1, round(draft_width * height / width))
+            image.draft(image.mode, (draft_width * IMAGE_DRAFT_FACTOR,
+                                     draft_height * IMAGE_DRAFT_FACTOR))
+
+        image.load()
+    finally:
+        # The picture is already in memory: releasing the answer puts the
+        # connection back in the pool, ready for the next ticket.
+        response.close()
+
+    return image
+
+
+def content_width_for(source_width: int, requested_width,
+                      safe_width: int) -> int:
+    """Width in dots the picture is printed at, never wider than the paper."""
+    target_width = (int(requested_width) if requested_width is not None
+                    else source_width)
+
+    return max(1, min(target_width, safe_width))
+
+
+def prepare_image(source_image, canvas_width: int, safe_width: int,
+                  requested_width):
+    """
+    The picture as the printer draws it: transparency is paper, the content fits
+    the safe zone, the paper around it is white and only ink is left.
+    """
+    source_width, source_height = source_image.size
+    content_width = content_width_for(source_width, requested_width, safe_width)
+    content_height = max(1, round(content_width * source_height / source_width))
+
+    scaled_image = shrink_image(flatten_image(source_image), content_width,
+                                content_height)
+
+    # A picture as wide as the paper has no margin to paint: the canvas, its
+    # white fill and the copy would only be thrown away.
+    if content_width == canvas_width:
+        return dither_image(scaled_image)
+
+    canvas_image = Image.new('L', (canvas_width, content_height), 255)
+    canvas_image.paste(scaled_image, ((canvas_width - content_width) // 2, 0))
+
+    return dither_image(canvas_image)
+
+
+def dither_image(image):
+    """Black ink or paper, the way the single-colour head sees the picture."""
+    return image.convert('1', dither=Image.Dither.FLOYDSTEINBERG)
+
+
+def flatten_image(image):
+    """
+    Draws the picture over white paper as a single tone, so no transparency is
+    left.
+
+    The head has one ink, so the colour of a pixel is already lost: a lone tone
+    carries what the paper will show, and moving a third of the bytes of an
+    RGB picture around is what made a camera photo feel slow.
+    """
+    has_alpha = image.mode in ('RGBA', 'LA') or (
+        image.mode == 'P' and 'transparency' in image.info)
+
+    if not has_alpha:
+        return image.convert('L')
+
+    with_alpha = image.convert('RGBA')
+    paper = Image.new('L', with_alpha.size, 255)
+    paper.paste(with_alpha.convert('L'), mask=with_alpha.split()[3])
+
+    return paper
+
+
+def shrink_image(image, width: int, height: int):
+    """
+    Scales the picture to the printed size.
+
+    A big downscale is done in two steps —an integer box reduction, which is
+    very fast, and one last Lanczos resize— because a single Lanczos pass over a
+    camera photo is what made printing a picture feel slow.
+    """
+    factor = image.width // width if width > 0 else 1
+
+    if factor >= 2 and image.height // factor >= height:
+        image = image.reduce(factor)
+
+    if image.size != (width, height):
+        image = image.resize((width, height), Image.Resampling.LANCZOS)
+
+    return image
+
+
+def encode_image_bands(image, canvas_width: int) -> list:
+    """
+    ESC/POS bytes of the picture, band by band.
+
+    The command is written here instead of asking python-escpos for it: the
+    library rebuilds every band as a new picture —RGBA, then white paper, then
+    grey, then inverted, then black and white again— before it emits the same
+    eight bytes of header that this function needs.
+    """
+    rows = ink_bits(image, canvas_width)
+    row_bytes = (canvas_width + 7) // 8
+    bands = []
+
+    for top in range(0, image.size[1], IMAGE_CHUNK_HEIGHT):
+        height = min(IMAGE_CHUNK_HEIGHT, image.size[1] - top)
+        band_rows = rows[top * row_bytes:(top + height) * row_bytes]
+
+        bands.append(RASTER_COMMAND
+                     + row_bytes.to_bytes(2, 'little')
+                     + height.to_bytes(2, 'little')
+                     + band_rows)
+
+    return bands
+
+
+def ink_bits(image, canvas_width: int) -> bytes:
+    """
+    The picture as the head reads it: one bit per dot, rows left to right, and a
+    bit set where paper is burned.
+    """
+    row_bytes = (canvas_width + 7) // 8
+    padded_width = row_bytes * 8
+
+    bits = image
+
+    if bits.width != padded_width:
+        # The bits that fill the last byte of a row are paper, never ink.
+        bits = Image.new('1', (padded_width, bits.height), 1)
+        bits.paste(image, (0, 0))
+
+    # A black dot is a zero in the picture of Pillow and a one for the printer.
+    return bits.tobytes().translate(INK_BITS_TABLE)
 
 
 # --- Tray icon -------------------------------------------------------------

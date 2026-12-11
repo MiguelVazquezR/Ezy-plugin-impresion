@@ -22,6 +22,22 @@ from io import BytesIO
 
 logger = logging.getLogger('MiPluginLogger')
 
+# Windows sigue aceptando bytes en una cola desconectada y luego los descarta:
+# el plugin respondía "impresión finalizada" y el ticket nunca salía. Estas
+# banderas indican que el trabajo no va a llegar al papel, así que la petición
+# debe fallar en lugar de mentir.
+UNREACHABLE_STATUS_FLAGS = (
+    (0x00000080, 'la impresora está desconectada (cola sin conexión)'),
+    (0x00001000, 'la impresora no está disponible'),
+    (0x00000002, 'la impresora reporta un error'),
+    (0x00400000, 'la tapa de la impresora está abierta'),
+)
+PRINTER_ATTRIBUTE_WORK_OFFLINE = 0x00000400
+
+
+class PrinterUnavailableError(RuntimeError):
+    """La impresora no puede recibir el trabajo en este momento."""
+
 
 def obtener_directorio_plugins():
     """Ruta estándar de datos del plugin según el sistema operativo."""
@@ -54,10 +70,46 @@ class BackendWindows:
 
     def abrir(self, nombre_impresora):
         self._hPrinter = self._win32print.OpenPrinter(nombre_impresora)
-        self._win32print.StartDocPrinter(self._hPrinter, 1,
-                                         ("Ticket Plugin Flask", None, "RAW"))
-        self._win32print.StartPagePrinter(self._hPrinter)
-        self._abierto = True
+        try:
+            self._verificar_disponibilidad(nombre_impresora)
+            self._win32print.StartDocPrinter(self._hPrinter, 1,
+                                             ("Ticket Plugin Flask", None, "RAW"))
+            self._win32print.StartPagePrinter(self._hPrinter)
+            self._abierto = True
+        except Exception:
+            # El handle queda colgado si no se cierra aquí; el spooler lo
+            # mantendría bloqueado para el siguiente intento.
+            self._win32print.ClosePrinter(self._hPrinter)
+            self._hPrinter = None
+            raise
+
+    def _verificar_disponibilidad(self, nombre_impresora):
+        """Falla antes de escribir cuando la cola no puede entregar el trabajo."""
+        try:
+            info = self._win32print.GetPrinter(self._hPrinter, 2)
+        except Exception as error:
+            # Algunos drivers no publican el estado: se intenta imprimir igual.
+            logger.warning(f"No se pudo leer el estado de '{nombre_impresora}': {error}")
+            return
+
+        estado = info.get('Status', 0)
+        atributos = info.get('Attributes', 0)
+        logger.info(f"Estado de la cola '{nombre_impresora}': "
+                    f"status=0x{estado:08x} attributes=0x{atributos:08x}")
+
+        motivo = None
+        if atributos & PRINTER_ATTRIBUTE_WORK_OFFLINE:
+            motivo = 'la cola está marcada como desconectada'
+        else:
+            for bandera, descripcion in UNREACHABLE_STATUS_FLAGS:
+                if estado & bandera:
+                    motivo = descripcion
+                    break
+
+        if motivo:
+            raise PrinterUnavailableError(
+                f"No se pudo imprimir en '{nombre_impresora}': {motivo}. "
+                "Revisa la conexión de la impresora e inténtalo de nuevo.")
 
     def escribir(self, datos):
         if not self._abierto:
